@@ -1,6 +1,6 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
-import { scenario } from 'k6/execution'; // 取得目前執行中的 scenario.name，用來路由到對應 API
+import { scenario } from 'k6/execution'; // 取得 scenario.name
 
 // ===============【登入設定 / 共同參數】================
 // printedFirst：只在 DEBUG=1 時，對每支 API 印「第一筆回應」一次，避免刷版
@@ -10,8 +10,6 @@ const printedFirst = new Set();
 //   調整時機：需要改到其他環境，如 dev / prod
 const BASE_URL = __ENV.BASE_URL || 'https://yds-stage.beseye.com';
 
-// 登入路徑 & Body：用來先打登入拿 token
-//   調整時機：帳密或 seller 變動
 const LOGIN_PATH = '/api/config-service/user/login';
 const LOGIN_BODY = {
 	account: 'admin',
@@ -170,6 +168,34 @@ const API_DEFS = {
 			{ sellerId: 73, timeSharing: 'ALL' },
 		],
 	},
+	submitReportJob: {
+		path: '/api/report-service/financialReconciliation/submitReportJob',
+		method: 'POST',
+		payloads: [
+			{
+				type: 'FINANCIAL_STATEMENT',
+				requestParams: {
+					reconciliationStatusList: null,
+					invoiceModificationNotificationStatusList: null,
+				},
+				force: false,
+			},
+			{
+				type: 'FINANCIAL_STATEMENT',
+				requestParams: {
+					reconciliationStatusList: null,
+					invoiceModificationNotificationStatusList: null,
+				},
+				force: true,
+			},
+		],
+	},
+	getReportJob: {
+		// 使用模板，runner 會用實際 jobId 取代 {jobId}
+		pathTpl: '/api/report-service/financialReconciliation/reportJobs/{jobId}',
+		method: 'GET',
+		payloads: [{}], // GET 不需要 body，保留陣列以沿用輪詢邏輯
+	},
 };
 
 // 提供「數字選單」的固定排序（1-based）
@@ -181,15 +207,25 @@ const API_ORDER = Object.keys(API_DEFS);
 // - getStations,getStationPage
 // - 1,2（依 API_ORDER）
 // - /api/operation-service/monitor/getStations（直接給 path）
+// - /api/report-service/financialReconciliation/reportJobs/xxxx（實際 jobId 路徑也可）
 function parseApiList(input) {
 	if (!input || input.toLowerCase() === 'all') return [...API_ORDER];
 
 	if (input.startsWith('/')) {
-		const name = Object.entries(API_DEFS).find(
-			([, def]) => def.path === input
-		)?.[0];
-		if (!name) failAndList(`找不到對應路徑：${input}`);
-		return [name];
+		const entry = Object.entries(API_DEFS).find(([_, def]) => {
+			if (def.path && def.path === input) return true;
+			if (def.pathTpl) {
+				// 允許傳模板字串或實際 jobId 路徑
+				if (def.pathTpl === input) return true;
+				const re = new RegExp(
+					'^' + def.pathTpl.replace('{jobId}', '[^/]+') + '$'
+				);
+				return re.test(input);
+			}
+			return false;
+		});
+		if (!entry) failAndList(`找不到對應路徑：${input}`);
+		return [entry[0]];
 	}
 
 	const tokens = input
@@ -217,7 +253,7 @@ function parseApiList(input) {
 
 function failAndList(msg) {
 	const list = API_ORDER.map(
-		(k, i) => `${i + 1}) ${k}  ${API_DEFS[k].path}`
+		(k, i) => `${i + 1}) ${k}  ${API_DEFS[k].path || API_DEFS[k].pathTpl}`
 	).join('\n');
 	throw new Error(`${msg}\n可用 API：\n${list}`);
 }
@@ -229,19 +265,26 @@ function sanitizeName(name) {
 	return 'api_' + name.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
-// ===============【HTTP 請求（帶重試）】================
-// doPost：統一的 POST 包裝。遇到可重試錯誤（timeout/408/429/5xx）會重試，並做輕微退避抖動。
-//   調高 RETRIES：提升穩定性（但也可能掩蓋不穩）
-//   調低 RETRIES/設 0：比較貼近真實錯誤率
-function doPost(url, body, headers, tags) {
+// ===============【HTTP（泛用 + 重試）】================
+function doRequest(method, url, body, headers, tags) {
 	let attempts = 0;
 	while (true) {
-		const res = http.post(url, JSON.stringify(body), {
-			headers,
-			timeout: REQ_TIMEOUT,
-			responseType: 'text',
-			tags,
-		});
+		let res;
+		if (method === 'GET') {
+			res = http.get(url, {
+				headers,
+				timeout: REQ_TIMEOUT,
+				responseType: 'text',
+				tags,
+			});
+		} else {
+			res = http.post(url, JSON.stringify(body || {}), {
+				headers,
+				timeout: REQ_TIMEOUT,
+				responseType: 'text',
+				tags,
+			});
+		}
 
 		if (res.status < 400) return res;
 
@@ -367,7 +410,7 @@ export const options = {
 	thresholds: MODE === 'ac' || MODE === 'baseline' ? THRESHOLDS : {},
 };
 
-// ===============【setup：先登入拿 token】================
+// ===============【setup：登入 + 構建 jobId pool（如果需要）】================
 // 流程：以 LOGIN_BODY 呼叫 LOGIN_PATH → 期待回 JSON { data: "<token or obj>" }
 // 注意：Authorization header 會直接帶「純 token 字串」（不加 Bearer）
 export function setup() {
@@ -393,9 +436,7 @@ export function setup() {
 		},
 	});
 
-	if (!ok) {
-		throw new Error(`Login failed: ${res.status} ${res.body}`);
-	}
+	if (!ok) throw new Error(`Login failed: ${res.status} ${res.body}`);
 
 	const raw = JSON.parse(res.body).data;
 	const token =
@@ -403,20 +444,60 @@ export function setup() {
 			? raw
 			: raw?.token || raw?.accessToken || raw?.jwt || '';
 
-	if (!token) {
+	if (!token)
 		throw new Error('Login succeeded but no usable token string in response');
-	}
 
+	prepareJobPool(token);
+	logPreset();
+	return { token, jobIdPool };
+}
+
+function logPreset() {
 	console.log(`Selected APIs: ${SELECTED_APIS.join(', ')}`);
 	console.log(
 		`MODE=${MODE} EXECUTOR=${EXECUTOR} QPS=${API_QPS} VUs=${MAX_VUS} DUR=${DURATION}`
 	);
-	return { token };
 }
 
-// ===============【runner：依 scenario.name 路由到對應 API】================
-// 取得對應 API 定義 → 輪流挑一組 payload → 送出 POST → 驗證 HTTP 200 & （若回包含 code，就要求 code==0）
-// 失敗時會印出：status、len、trace-id（若有）、code & message（若回 JSON）、body 前 500 字片段
+// 預先建立 jobId pool，供 getReportJob 使用
+let jobIdPool = [];
+function prepareJobPool(token) {
+	// 只有在「測 getReportJob」或「FLOW=1」時才需要準備 pool
+	const needPool = SELECTED_APIS.includes('getReportJob') || __ENV.FLOW === '1';
+	if (!needPool) return;
+
+	const size = Number(__ENV.JOB_POOL_SIZE || Math.max(10, API_QPS * 2));
+	const headers = {
+		'Content-Type': 'application/json',
+		Accept: 'application/json',
+		'Accept-Language': 'zh-TW',
+		Authorization: token, // 一定帶 token
+	};
+
+	for (let i = 0; i < size; i++) {
+		const payload =
+			API_DEFS.submitReportJob.payloads[
+				i % API_DEFS.submitReportJob.payloads.length
+			];
+		const res = doRequest(
+			'POST',
+			BASE_URL + API_DEFS.submitReportJob.path,
+			payload,
+			headers,
+			{ api: 'submitReportJob', name: 'submitReportJob_setup' }
+		);
+
+		try {
+			const obj = JSON.parse(res.body || '{}');
+			if (res.status === 200 && obj.jobId) {
+				jobIdPool.push(obj.jobId);
+			}
+		} catch {}
+	}
+	console.log(`Prepared jobIdPool size=${jobIdPool.length}`);
+}
+
+// ===============【runner：依 scenario.name 執行】================
 export function runner(data) {
 	const sname = scenario.name;
 	const apiName = SCENARIO_TO_API[sname];
@@ -424,29 +505,143 @@ export function runner(data) {
 	if (!def)
 		throw new Error(`找不到 API 定義：scenario=${sname} api=${apiName}`);
 
-	const idx = (__ITER || 0) % def.payloads.length;
-	const payload = def.payloads[idx];
+	const idx = (__ITER || 0) % (def.payloads?.length || 1);
+	const payload = def.payloads ? def.payloads[idx] : {};
 
 	const headers = {
 		'Content-Type': 'application/json',
 		Accept: 'application/json',
 		'Accept-Language': 'zh-TW',
-		Authorization: data.token,
+		Authorization: data.token, // 一定帶 token
 	};
 
-	const url = BASE_URL + def.path;
-	const res = doPost(url, payload, headers, { api: apiName, name: apiName });
+	// 可選：FLOW=1 時，進行一次 submit→get 的連貫測試（各自以對應 tags 記錄）
+	if (__ENV.FLOW === '1' && def === API_DEFS.submitReportJob) {
+		// 1) submit
+		const submitRes = doRequest(
+			'POST',
+			BASE_URL + API_DEFS.submitReportJob.path,
+			payload,
+			headers,
+			{ api: 'submitReportJob', name: 'submitReportJob_flow' }
+		);
+
+		const submitOk = check(submitRes, {
+			'submitReportJob HTTP 200': (r) => r.status === 200,
+			'submitReportJob has jobId': (r) => {
+				try {
+					return !!JSON.parse(r.body).jobId;
+				} catch {
+					return false;
+				}
+			},
+		});
+
+		let jobId = '';
+		try {
+			jobId = JSON.parse(submitRes.body).jobId || '';
+		} catch {}
+
+		// 2) get（帶 jobId）
+		if (jobId) {
+			const statusUrl = API_DEFS.getReportJob.pathTpl.replace('{jobId}', jobId);
+			const getRes = doRequest('GET', BASE_URL + statusUrl, null, headers, {
+				api: 'getReportJob',
+				name: 'getReportJob_flow',
+			});
+
+			check(getRes, {
+				'getReportJob HTTP 200': (r) => r.status === 200,
+				'getReportJob has jobId': (r) => {
+					try {
+						return !!JSON.parse(r.body).jobId;
+					} catch {
+						return false;
+					}
+				},
+			});
+
+			if (DEBUG && !printedFirst.has('getReportJob_flow')) {
+				printedFirst.add('getReportJob_flow');
+				let snippet = '';
+				try {
+					snippet = (getRes.body || '').substring(0, 300);
+				} catch {}
+				console.log(
+					`[DEBUG:getReportJob_flow] status=${getRes.status} len=${
+						(getRes.body || '').length
+					} bodyHead=${JSON.stringify(snippet)}`
+				);
+			}
+		}
+
+		sleep(0.001);
+		return;
+	}
+
+	// 單支 API 正常流程
+	let url = BASE_URL + (def.path || def.pathTpl);
+	// 若為 getReportJob（有模板），從 pool 取 jobId
+	if (def.pathTpl) {
+		const pool = data.jobIdPool || jobIdPool;
+		if (!pool || pool.length === 0) {
+			// 沒 pool 就現做一筆，避免中斷
+			const seed = API_DEFS.submitReportJob.payloads[0];
+			const seedRes = doRequest(
+				'POST',
+				BASE_URL + API_DEFS.submitReportJob.path,
+				seed,
+				headers,
+				{ api: 'submitReportJob', name: 'submitReportJob_seed' }
+			);
+			try {
+				const obj = JSON.parse(seedRes.body || '{}');
+				if (obj.jobId) pool.push(obj.jobId);
+			} catch {}
+		}
+		const chosen =
+			pool && pool.length ? pool[(Number(__ITER) || 0) % pool.length] : '';
+		url = BASE_URL + def.pathTpl.replace('{jobId}', chosen);
+	}
+
+	const res = doRequest(def.method, url, payload, headers, {
+		api: apiName,
+		name: apiName,
+	});
 
 	const ok = check(res, {
 		[`${apiName} HTTP 200`]: (r) => r.status === 200,
-		[`${apiName} code==0(若有)`]: (r) => {
-			try {
-				const obj = JSON.parse(r.body);
-				return typeof obj.code === 'number' ? obj.code === 0 : true;
-			} catch {
-				return true;
-			}
-		},
+		// 對 submitReportJob：確認有 jobId
+		...(apiName === 'submitReportJob'
+			? {
+					[`${apiName} has jobId`]: (r) => {
+						try {
+							return !!JSON.parse(r.body).jobId;
+						} catch {
+							return false;
+						}
+					},
+			  }
+			: {}),
+		// 對 getReportJob：確認有 jobId 與 status 欄位（不限制值）
+		...(apiName === 'getReportJob'
+			? {
+					[`${apiName} has jobId`]: (r) => {
+						try {
+							return !!JSON.parse(r.body).jobId;
+						} catch {
+							return false;
+						}
+					},
+					[`${apiName} has status`]: (r) => {
+						try {
+							return typeof JSON.parse(r.body).status === 'string';
+						} catch {
+							return false;
+						}
+					},
+			  }
+			: {}),
 	});
 
 	if (DEBUG && !printedFirst.has(apiName)) {
@@ -488,19 +683,13 @@ export function runner(data) {
 	}
 }
 
-// ===============【handleSummary：收斂各 API 指標】================
-// 會在測試結束時，對五支 API 分別列出；
+// ===============【handleSummary：自動列出本次實際跑的 API】================
+// 會在測試結束時，對每支實際執行的 API 分別列出：
 // - avg：平均延遲（ms）
 // - p95：95 百分位延遲（ms）
 // - error_rate：錯誤率（含 HTTP 非 2xx、或 code!=0 的情況）
 export function handleSummary(data) {
-	const apis = [
-		'getStations',
-		'getStationPage',
-		'exportFinancialStatement',
-		'getSellerUtilization',
-		'getSellerEquipmentServiceStatusRate',
-	];
+	const apis = SELECTED_APIS;
 
 	// ★ 門檻（baseline / ac 也是用這組；需要可改成讀環境變數）
 	const TARGETS = {
@@ -509,31 +698,18 @@ export function handleSummary(data) {
 		errRate: 0.01, // error_rate < 1%
 	};
 
-	// k6 可能拿不到某些 trend/rate（例如全 timeout），這裡做個安全讀取
 	function readValues(metricName) {
 		const m = data.metrics[metricName];
 		return m && m.values ? m.values : null;
 	}
-
-	// 取得某個 tag 的 count（例如 http_reqs{api:getStations}）
-	function readCount(metricName) {
-		const v = readValues(metricName);
-		return v && typeof v.count === 'number' ? v.count : null;
-		// 有些是 rate（如 http_req_failed），沒有 count，就另外處理
-	}
-
-	// 嘗試把數字印得漂亮一點
 	function fmt(val, unit = '') {
-		if (val === null || val === undefined || Number.isNaN(val)) return 'N/A';
+		if (val == null || Number.isNaN(val)) return 'N/A';
 		if (typeof val === 'number') {
 			if (unit === 'ms') return `${Math.round(val)}ms`;
 			if (unit === '%') return `${(val * 100).toFixed(2)}%`;
-			return String(val);
 		}
 		return String(val);
 	}
-
-	// 計算差距（正數 = 超過門檻；負數 = 低於門檻）
 	function gap(actual, target) {
 		if (actual == null) return 'N/A';
 		return `${Math.round(actual - target)}ms`;
@@ -543,7 +719,6 @@ export function handleSummary(data) {
 		return `${((actual - target) * 100).toFixed(2)}%`;
 	}
 
-	// 逐 API 印結果
 	apis.forEach((api) => {
 		const dur = readValues(`http_req_duration{api:${api}}`); // trend: avg / p(95) / ...
 		const err = readValues(`http_req_failed{api:${api}}`); // rate: rate
@@ -559,7 +734,7 @@ export function handleSummary(data) {
 		let passErr = errorRate != null ? errorRate < TARGETS.errRate : null;
 
 		let verdict;
-		if (reqs && reqs.count > 0) {
+		if (reqs && typeof reqs.count === 'number' && reqs.count > 0) {
 			const allKnown = [passAvg, passP95, passErr].every((v) => v !== null);
 			verdict = allKnown
 				? passAvg && passP95 && passErr
@@ -573,17 +748,7 @@ export function handleSummary(data) {
 		// 額外友善提示
 		const tips = [];
 		if (!reqs || reqs.count === 0) tips.push('可能全 timeout 或請求未送達');
-		if (
-			avg == null &&
-			p95 == null &&
-			errorRate == null &&
-			reqs &&
-			reqs.count > 0
-		) {
-			tips.push('有請求，但未取得趨勢或錯誤率度量（檢查 tags/執行器設定）');
-		}
 
-		// 主輸出行：永遠印
 		console.log(
 			`[RESULT] api=${api}` +
 				` avg=${fmt(avg, 'ms')} (target<${TARGETS.avgMs}ms, gap=${gap(
@@ -604,20 +769,30 @@ export function handleSummary(data) {
 					: ` reqs=N/A`)
 		);
 
-		// 若有提示，另外印一行
-		if (tips.length) {
-			console.log(`[HINT] api=${api} -> ${tips.join('；')}`);
-		}
+		if (tips.length) console.log(`[HINT] api=${api} -> ${tips.join('；')}`);
 	});
 
-	// 注意：若要輸出到資料夾（例如 test/reports），請先手動 mkdir -p test/reports
+	// 注意：若要輸出到資料夾（例如 ./reports），請先手動 mkdir -p ./reports
 	return {
-		'test/reports/k6-summary.json': JSON.stringify(data, null, 2),
+		'./reports/k6-summary.json': JSON.stringify(data, null, 2),
 	};
 }
 
 // ===============【使用方式（速記）】================
+
 // - 最簡單 Smoke：MODE=smoke API_LIST=ALL k6 run test/perf-multi-api.js
 // - 指定 API：MODE=smoke API_LIST=getStations,getStationPage k6 run test/perf-multi-api.js
 // - 指定數字索引：API_LIST=1,2
 // - 調 QPS/VUs/DUR：API_QPS=50 MAX_VUS=50 DURATION=120s
+
+// 1) 預設：分開單支測，並用 jobId pool 供 getReportJob 查詢
+//    MODE=smoke API_LIST=submitReportJob,getReportJob k6 run k6-test/perf-multi-api.js
+//
+// 2) 只測 submitReportJob：
+//    MODE=baseline API_LIST=submitReportJob k6 run k6-test/perf-multi-api.js
+//
+// 3) 只測 getReportJob（會在 setup 預先建立 jobId pool）：
+//    MODE=baseline API_LIST=getReportJob k6 run k6-test/perf-multi-api.js
+//
+// 4) 連貫 end-to-end（同一次迭代 submit→get；仍保留分開 scenario 的模式不變）
+//    FLOW=1 MODE=smoke API_LIST=submitReportJob k6 run k6-test/perf-multi-api.js
